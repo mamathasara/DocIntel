@@ -102,6 +102,30 @@ st.markdown(
     .confidence-pct.good { color: #1F8A5C; }
     .confidence-pct.warn { color: #B7791F; }
     .confidence-pct.critical { color: #C0433A; }
+    /* Memory bar: one track split into two segments, unlike the
+       confidence meter's single fill — the point is the RATIO of
+       summarized to verbatim history, not a percentage of one thing. */
+    .memory-track {
+        width: 160px;
+        height: 6px;
+        border-radius: 4px;
+        background: #EDEEEA;
+        overflow: hidden;
+        display: flex;
+    }
+    .memory-summarized {
+        height: 100%;
+        background: #7A4FB0;
+    }
+    .memory-verbatim {
+        height: 100%;
+        background: #00968C;
+    }
+    .memory-note {
+        font-size: 12px;
+        color: #8A93A3;
+    }
+    .memory-note b { color: #4B5468; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -130,6 +154,91 @@ def render_confidence(confidence, label="Retrieval Confidence"):
         f'</div>',
         unsafe_allow_html=True,
     )
+
+
+# ============================================================
+# Render the "Memory" bar: how this session's history is split
+# between the verbatim prompt window and the rolling summary.
+#
+# Deliberately a SPLIT bar, not a filling gauge. The backend
+# compacts continuously — one turn at a time, roughly every
+# question once past the token budget — so a fill-up-then-reset
+# gauge would pin at ~100% forever and read as a permanent
+# warning. The summarized-vs-verbatim ratio, by contrast, keeps
+# changing meaningfully for the whole session.
+#
+# Numbers come from GET /sessions/{id}/context, which computes
+# them with the same find_window_start() the ask flow uses — so
+# this shows the real split, not an estimate.
+# ============================================================
+
+def render_memory_bar(context):
+
+    total = context["total_turns"]
+
+    if not total:
+        return
+
+    summarized = context["summarized_turns"]
+    verbatim = context["verbatim_turns"]
+
+    summarized_pct = round(summarized / total * 100)
+    verbatim_pct = 100 - summarized_pct
+
+    if summarized:
+        note = (
+            f'<b>{summarized}</b> summarized · '
+            f'<b>{verbatim}</b> verbatim · '
+            f'{context["window_tokens"]:,}/'
+            f'{context["token_budget"]:,} tokens'
+        )
+    else:
+        # Shown before the first fold too: a bar that appeared out of
+        # nowhere at turn 7 would be more confusing than one that was
+        # always there and simply changed.
+        note = (
+            f'all <b>{verbatim}</b> turns verbatim · '
+            f'{context["window_tokens"]:,}/'
+            f'{context["token_budget"]:,} tokens'
+        )
+
+    st.markdown(
+        f'<div class="confidence-row">'
+        f'<span class="confidence-label">Memory</span>'
+        f'<div class="memory-track">'
+        f'<div class="memory-summarized" '
+        f'style="width:{summarized_pct}%"></div>'
+        f'<div class="memory-verbatim" '
+        f'style="width:{verbatim_pct}%"></div>'
+        f'</div>'
+        f'<span class="memory-note">{note}</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def fetch_session_context(session_id):
+    """
+    Ask the backend how the session's history is currently split.
+    Cheap (a local SQLite read plus token counting, no LLM call), so
+    it is fine to call on every Streamlit rerun. Returns None on any
+    failure, since a missing memory bar must never break the chat.
+    """
+
+    try:
+
+        response = requests.get(
+            f"{API_URL}/sessions/{session_id}/context",
+            timeout=10,
+        )
+
+        if response.ok:
+            return response.json()
+
+    except requests.exceptions.RequestException:
+        pass
+
+    return None
 
 
 # ============================================================
@@ -230,6 +339,94 @@ st.write(
 # have to go find in a separate list.
 if "recent_uploads" not in st.session_state:
     st.session_state.recent_uploads = []
+
+
+# ============================================================
+# Sidebar - Chat history (ChatGPT-style list of past chats,
+# backed by the /sessions endpoints — persisted in SQLite so it
+# survives a page refresh or app restart, unlike chat_history
+# alone which only lives in this browser tab's session state).
+# ============================================================
+
+if "active_session_id" not in st.session_state:
+    st.session_state.active_session_id = None
+
+st.sidebar.header("🕘 Chats")
+
+if st.sidebar.button("➕ New chat", use_container_width=True):
+
+    st.session_state.chat_history = []
+    st.session_state.active_session_id = None
+
+    st.rerun()
+
+sessions_response = requests.get(
+    f"{API_URL}/sessions",
+    timeout=30,
+)
+
+if sessions_response.ok:
+
+    for session in sessions_response.json()["sessions"]:
+
+        session_title = session["title"] or "New chat"
+        is_active = session["id"] == st.session_state.active_session_id
+
+        col_select, col_delete = st.sidebar.columns([5, 1])
+
+        with col_select:
+
+            if st.button(
+                ("📍 " if is_active else "") + session_title,
+                key=f"session_{session['id']}",
+                use_container_width=True,
+            ):
+
+                messages_response = requests.get(
+                    f"{API_URL}/sessions/{session['id']}",
+                    timeout=30,
+                )
+
+                if messages_response.ok:
+
+                    st.session_state.chat_history = [
+                        {
+                            "question": message["question"],
+                            "answer": message["answer"],
+                            "sources": message["sources"],
+                            "confidence": message["confidence"],
+                            "scope_document": message["scope_document"],
+                            "steps": [],
+                        }
+                        for message in messages_response.json()["messages"]
+                    ]
+
+                    st.session_state.active_session_id = session["id"]
+
+                    st.rerun()
+
+        with col_delete:
+
+            if st.button(
+                "🗑️",
+                key=f"delete_session_{session['id']}",
+            ):
+
+                requests.delete(
+                    f"{API_URL}/sessions/{session['id']}",
+                    timeout=30,
+                )
+
+                if session["id"] == st.session_state.active_session_id:
+
+                    st.session_state.chat_history = []
+                    st.session_state.active_session_id = None
+
+                st.rerun()
+
+else:
+
+    st.sidebar.caption("Could not load chat history.")
 
 
 # Sidebar - Document Upload
@@ -447,6 +644,19 @@ with tab_chat:
 
     st.header("💬 Ask your documents")
 
+    # What the LLM will actually be told about this conversation, as
+    # opposed to what the transcript below shows. Only meaningful once
+    # a session exists, since the rolling summary is stored per
+    # session.
+    if st.session_state.active_session_id:
+
+        session_context = fetch_session_context(
+            st.session_state.active_session_id
+        )
+
+        if session_context:
+            render_memory_bar(session_context)
+
     # Show what's been uploaded this session, front and center,
     # before you'd even think to ask a question about it.
     for upload in st.session_state.recent_uploads:
@@ -597,6 +807,23 @@ with tab_chat:
 
     if question:
 
+        # Lazily create a session on the first question of a new
+        # chat, rather than on page load -- so an unused "New
+        # chat" click never litters the sidebar with an empty,
+        # untitled session.
+        if st.session_state.active_session_id is None:
+
+            create_session_response = requests.post(
+                f"{API_URL}/sessions",
+                timeout=30,
+            )
+
+            if create_session_response.ok:
+
+                st.session_state.active_session_id = (
+                    create_session_response.json()["id"]
+                )
+
         with st.chat_message("user"):
 
             st.write(
@@ -625,6 +852,7 @@ with tab_chat:
                             for turn in st.session_state.chat_history
                         ],
                         "document": scope_document,
+                        "session_id": st.session_state.active_session_id,
                     },
                     timeout=120,
                     stream=True,

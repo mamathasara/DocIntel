@@ -1,3 +1,4 @@
+import tiktoken
 from dotenv import load_dotenv
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
@@ -7,7 +8,39 @@ from langchain_openai import ChatOpenAI
 load_dotenv()
 
 # 2. Create the chat model (via LangChain)
-llm = ChatOpenAI(model="gpt-4o-mini")
+
+# Single source of truth for the model name: both the chat model and
+# the token counter below derive from it, so a model change can't
+# leave the counter measuring with the wrong tokenizer.
+LLM_MODEL = "gpt-4o-mini"
+
+llm = ChatOpenAI(model=LLM_MODEL)
+
+# 2b. Token counting — used by main.py to decide how much
+#     conversation history still fits in the prompt. Lives here
+#     rather than in main.py because the tokenizer is a property of
+#     the model, and the model is owned by this module. Counting in
+#     tokens (not words or turns) matters because answer lengths vary
+#     enormously in this app: a reformatted markdown table can be 10x
+#     the tokens of a one-line refusal, so a turn count is a poor
+#     proxy for actual prompt cost.
+
+_encoding = tiktoken.encoding_for_model(LLM_MODEL)
+
+
+def count_tokens(text: str) -> int:
+
+    return len(_encoding.encode(text))
+
+
+def count_turn_tokens(turn: dict) -> int:
+    """
+    Token cost of one conversation turn as it will actually appear in
+    the prompt — question plus answer, matching what
+    format_chat_history() emits for that turn.
+    """
+
+    return count_tokens(turn["question"] + turn["answer"])
 
 # Must stay in sync with the refusal instruction inside
 # PROMPT_TEMPLATE below. main.py compares the LLM's raw
@@ -207,21 +240,146 @@ def summarize_document(text_sample: str) -> str:
 # 5. Format prior turns for the prompt
 def format_chat_history(
     chat_history: list[dict] | None,
+    summary: str | None = None,
 ) -> str:
+    """
+    Render conversation context for a prompt. `summary` is the rolling
+    recap of turns that have aged out of the verbatim window (see
+    compact_history in main.py); `chat_history` is the window itself.
+    Both are optional, so callers that don't compact at all still work
+    unchanged.
+    """
 
-    if not chat_history:
+    parts = []
+
+    if summary:
+        parts.append(
+            f"[Summary of earlier conversation]\n{summary}"
+        )
+
+    if chat_history:
+
+        if summary:
+            parts.append("[Most recent turns, verbatim]")
+
+        for turn in chat_history:
+            parts.append(f"User: {turn['question']}")
+            parts.append(f"Assistant: {turn['answer']}")
+
+    if not parts:
         return "No previous conversation."
 
-    lines = []
-
-    for turn in chat_history:
-        lines.append(f"User: {turn['question']}")
-        lines.append(f"Assistant: {turn['answer']}")
-
-    return "\n".join(lines)
+    return "\n".join(parts)
 
 
-# 5b. Rewrite a follow-up question into a standalone one, using
+# 5b. Rolling conversation summary — folds turns that have aged out
+#     of the verbatim window into a running recap, so a long session
+#     stops growing the prompt linearly. Deliberately NOT prose: the
+#     summary's only job in this app is letting
+#     rewrite_query_with_history() below still resolve a reference
+#     like "their pricing" many turns later. Facts never come from
+#     history (the answer prompt forbids it) — they come from
+#     retrieved chunks. So what has to survive compaction is entity
+#     identity, not narrative, and a structured list of entities
+#     compresses far better than a paragraph: a 200-turn session
+#     about five companies still only names five companies.
+#
+#     Sections cap independently, so when the summary is squeezed the
+#     oldest TOPICS drop while the entity list stays intact — rather
+#     than the model shaving specifics off everything evenly, which
+#     is what a single prose budget produces.
+
+# Ceiling on the summary itself, in tokens. Measured with the same
+# encoding as everything else — a word cap can only be requested of
+# the LLM, never enforced. Generous (~750 words) because a whole
+# session's memory has to fit here, but bounded rather than unlimited
+# because the summary rides along in BOTH the rewrite chain and the
+# answer chain, so its size is paid twice per question.
+SUMMARY_TOKEN_BUDGET = 1000
+
+HISTORY_SUMMARY_PROMPT_TEMPLATE = ChatPromptTemplate.from_template(
+    """
+You are maintaining a running summary of a conversation between a
+user and an assistant that answers questions about company documents.
+
+Update the existing summary so that it also covers the new turns
+below.
+
+Output EXACTLY these three sections, in this order:
+
+COMPANIES / DOCUMENTS DISCUSSED:
+  A comma-separated list of every company, document, and file name
+  mentioned so far. Never drop an entry from this list — these are
+  what later follow-up questions refer back to.
+
+KEY TOPICS COVERED:
+  Short phrases for what was actually asked about (e.g. "termination
+  notice period", "SOC2 audit scope"). Keep the most recent topics.
+  If the list is getting long, drop the OLDEST topics — never the
+  companies above.
+
+LAST REFERENT:
+  One line stating what a pronoun in the next question would most
+  likely mean, e.g. 'they/it = Contoso (security policy)'. Base this
+  on the most recent turn only.
+
+Rules:
+- Preserve specific names, dates, and numbers exactly as written.
+- Do not add information the conversation did not establish.
+- No narration ("the user then asked..."). Facts and phrases only.
+- Return ONLY the three sections, nothing else.
+
+Existing summary:
+{existing_summary}
+
+New turns to fold in:
+{new_turns}
+
+Updated summary:
+"""
+)
+
+history_summary_chain = (
+    HISTORY_SUMMARY_PROMPT_TEMPLATE | llm | StrOutputParser()
+)
+
+
+def update_history_summary(
+    existing_summary: str | None,
+    new_turns: list[dict],
+) -> str:
+    """
+    Fold `new_turns` into `existing_summary` and return the updated
+    summary. The prompt is always small — the existing summary plus
+    however many turns just aged out — so this stays a cheap call
+    whether the session is on question 10 or question 200.
+
+    If the result exceeds SUMMARY_TOKEN_BUDGET, one re-compression
+    pass runs with no new turns, which re-applies the "drop oldest
+    topics, keep the companies" rule to the summary itself. Only one
+    pass: it's a cost guard, not a loop to convergence.
+    """
+
+    summary = history_summary_chain.invoke({
+        "existing_summary": existing_summary or "No summary yet.",
+        "new_turns": format_chat_history(new_turns),
+    }).strip()
+
+    if count_tokens(summary) > SUMMARY_TOKEN_BUDGET:
+
+        summary = history_summary_chain.invoke({
+            "existing_summary": summary,
+            "new_turns": (
+                "No new turns. Shorten the summary above to fit, "
+                "dropping the oldest key topics first and keeping "
+                "the companies/documents list complete."
+            ),
+        }).strip()
+
+    return summary
+
+
+# 5c. Rewrite a follow-up question into a standalone one, using
 #     prior turns, so retrieval (which never sees the conversation
 #     itself, only whatever string it's given) can actually find
 #     relevant chunks for a question like "what about their
@@ -257,11 +415,14 @@ rewrite_query_chain = (
 def rewrite_query_with_history(
     question: str,
     chat_history: list[dict] | None,
+    history_summary: str | None = None,
 ) -> str:
 
     rewritten = rewrite_query_chain.invoke({
         "question": question,
-        "chat_history": format_chat_history(chat_history),
+        "chat_history": format_chat_history(
+            chat_history, history_summary
+        ),
     })
 
     return rewritten.strip()
@@ -272,6 +433,7 @@ def call_llm(
     question: str,
     retrieved_chunks: list[dict],
     chat_history: list[dict] | None = None,
+    history_summary: str | None = None,
 ) -> str:
     """
     Generate an answer using only the retrieved
@@ -313,7 +475,9 @@ Chunk ID: {chunk["chunk_id"]}
     return chain.invoke({
         "question": question,
         "context": context,
-        "chat_history": format_chat_history(chat_history),
+        "chat_history": format_chat_history(
+            chat_history, history_summary
+        ),
     })
 
 # 6b. Compare two companies — a separate prompt from the

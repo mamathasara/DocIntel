@@ -13,6 +13,7 @@ langchain-chroma==1.1.0
 langchain-huggingface==1.2.2
 langchain-text-splitters==1.1.2
 openai==2.53.0
+tiktoken==0.13.0
 
 # Vector store + embeddings
 chromadb==1.5.9

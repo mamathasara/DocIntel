@@ -11,7 +11,7 @@ from call_llm import classify_document, summarize_document
 
 # 1. ChromaDB configuration
 
-CHROMA_PATH = "chroma_db"
+CHROMA_PATH = str(Path(__file__).parent / "chroma_db")
 COLLECTION_NAME = "docintel_documents"
 
 

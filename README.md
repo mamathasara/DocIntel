@@ -18,6 +18,7 @@ Most RAG walkthroughs stop at "embed the query, grab the top-k chunks, ask an LL
 | Follow-up questions silently break | **Conversational query rewriting** — "what about their pricing?" is resolved into a standalone question *before* retrieval runs |
 | Answers with no source | **Inline `[N]` citations** with hover popups showing the exact quoted passage |
 | No sense of "was this a good answer?" | **Calibrated confidence scoring**, empirically tuned against real relevant/irrelevant queries — with a pre-LLM-call guardrail that skips the (paid) generation step entirely when retrieval confidence is too low |
+| Follow-ups get more expensive every single turn | **Token-budgeted history compaction** — a rolling per-session summary keeps prompt cost flat at question 200, not linear |
 | One document pile | **Multi-company organization** + a **Compare** feature for both company-vs-company Q&A and document-vs-document "what changed" diffing |
 
 Every one of these was implemented against a real, reproduced failure case, not a hypothetical one — see [Design decisions & tradeoffs](#design-decisions--tradeoffs) for how a few of the harder calls were made.
@@ -28,8 +29,9 @@ Every one of these was implemented against a real, reproduced failure case, not 
 
 ```mermaid
 flowchart TD
-    Q[User question] --> RW{Is this a follow-up?}
-    RW -- yes --> RWQ[Rewrite into a standalone question]
+    Q[User question] --> H[Compact history: rolling summary + verbatim token window]
+    H --> RW{Is this a follow-up?}
+    RW -- yes --> RWQ[Rewrite into a standalone question using summary and window]
     RW -- no --> S
     RWQ --> S[Search query]
     S --> V[Vector search, top 20]
@@ -67,6 +69,12 @@ flowchart LR
 - Conversational query rewriting for pronoun/context-dependent follow-ups
 - Document-scoped search — an "Ask about" dropdown to search one specific document instead of the whole corpus, so a vague question like "what is this about" doesn't have to guess which document you mean
 
+**Conversation memory**
+- ChatGPT-style chat sessions — a sidebar to start, switch, rename, and delete conversations, persisted in SQLite
+- Token-based history compaction: a rolling per-session summary absorbs turns as they age out of a `HISTORY_TOKEN_BUDGET = 1200` window (with a hard floor of 2 verbatim turns), so a 200-question session costs the same per question as a 10-question one
+- The summary deliberately stores **entity identity** — companies discussed, documents discussed, last referent — rather than prose, because its only job is letting a follow-up like "what about their pricing?" resolve correctly many turns later
+- A live **Memory bar** in the Chat tab showing the actual split, e.g. `3 summarized · 7 verbatim · 1,083/1,200 tokens`
+
 **Trust and safety**
 - Two-layer confidence guardrail: skips the LLM call entirely on clearly unanswerable questions, and cleans up the display if the LLM refuses anyway
 - Calibrated 0–100% confidence meter (good / warn / critical), tuned against real queries — not a made-up formula
@@ -103,10 +111,12 @@ flowchart LR
 | Vector store | ChromaDB, persistent, local |
 | Keyword search | `rank-bm25` (BM25Okapi) |
 | Reranking | `sentence-transformers` `CrossEncoder` |
+| Chat history | SQLite (`sessions.db`) |
+| Token counting | `tiktoken` |
 | Frontend | Streamlit |
 | Document parsing | PyMuPDF (PDF + OCR via `pytesseract`), `python-docx` |
 
-Every dependency choice here was deliberate about weight: BM25 was picked over `langchain_community`'s retriever wrapper to keep the mechanism transparent and the dependency tiny; the cross-encoder reranker piggybacks on `sentence-transformers`, which was already installed for embeddings, so reranking added **zero** new dependencies.
+Every dependency choice here was deliberate about weight: BM25 was picked over `langchain_community`'s retriever wrapper to keep the mechanism transparent and the dependency tiny; the cross-encoder reranker piggybacks on `sentence-transformers`, which was already installed for embeddings, so reranking added **zero** new dependencies; token counting reuses `tiktoken`, which `langchain-openai` already pulls in.
 
 ---
 
@@ -162,6 +172,7 @@ Streamlit will open the app in your browser.
 3. **Inspect** — hover any `[N]` citation to see the exact source passage it came from; check the confidence meter to gauge how grounded the answer is.
 4. **Manage** — the Documents tab lists everything indexed, grouped by company, with one-click delete.
 5. **Compare** — the Compare tab lets you either ask one question across two companies, or diff two specific document versions directly.
+6. **Keep separate threads** — the sidebar holds your chat sessions: start a new one, switch between them, rename, or delete. Each session carries its own memory, and the Memory bar shows how much of it is still verbatim versus summarized.
 
 ---
 
@@ -176,6 +187,12 @@ Streamlit will open the app in your browser.
 | `POST` | `/ask` | Ask a question (streaming NDJSON response) |
 | `POST` | `/compare` | Compare two companies on one question (streaming) |
 | `POST` | `/compare-documents` | Diff two specific documents (streaming) |
+| `POST` | `/sessions` | Start a new chat session |
+| `GET` | `/sessions` | List chat sessions |
+| `GET` | `/sessions/{id}` | Get one session's messages |
+| `GET` | `/sessions/{id}/context` | How history currently splits between summary and verbatim window (powers the Memory bar) |
+| `PATCH` | `/sessions/{id}` | Rename a session |
+| `DELETE` | `/sessions/{id}` | Delete a session |
 
 ---
 
@@ -191,8 +208,12 @@ backend/
   chunking.py              # Chunk splitting + PII redaction hook
   embedding.py             # Local embedding model
   pii_redaction.py         # Regex-based email/password redaction
+  sessions_db.py           # SQLite chat-history storage + compaction watermark
+  uploads/                 # Uploaded files land here (gitignored)
+  sessions.db              # Chat history database (gitignored)
+  docintel.log             # Structured log of every ask/compare
 frontend/
-  frontend.py             # Streamlit UI — Chat, Documents, Compare tabs
+  frontend.py             # Streamlit UI — Chat, Documents, Compare tabs + session sidebar
 ```
 
 ---
@@ -202,6 +223,9 @@ frontend/
 - Dependency footprint was kept deliberately lean — e.g. regex-based PII detection instead of a full NER model, and a lightweight BM25 library instead of a heavier retrieval framework.
 - Confidence scoring is empirically calibrated against real test queries, and was re-validated after adding reranking and MMR rather than assumed to still hold.
 - Guardrails run in two stages, before and after the LLM call, so low-confidence questions never trigger an unnecessary paid generation step.
+- The rolling conversation summary is a fixed-section entity list, not a paragraph. Facts are never allowed to come from history — they come from retrieved chunks — so what has to survive compaction is *who and what was being talked about*, and an entity list compresses far better than narrative (a 200-turn session about five companies still only names five companies).
+- The history window is measured in **tokens, not turns**, because answer length varies enormously here (a table-heavy answer can cost 10x a one-line refusal), so "last N turns" would mean wildly different prompt costs for the same setting.
+- The Memory bar is a *split* bar rather than a filling gauge: compaction is continuous, one turn at a time, so a fill-up-then-reset gauge would pin at ~100% for the rest of the session and read as a permanent warning.
 - The guardrail adapts to search scope — it only blocks generation for whole-corpus questions. When a specific document is chosen, a low score just means the wording doesn't closely match one chunk, not that the answer is missing, so the LLM still gets asked.
 
 ---

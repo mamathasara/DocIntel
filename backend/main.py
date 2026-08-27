@@ -21,49 +21,36 @@ from chroma_db import (
     get_document_chunks,
 )
 
+import sessions_db
 from retriever import retrieve_documents, hybrid_retrieve, compute_confidence
 from call_llm import (
     call_llm,
     compare_answer,
     compare_document_versions,
+    count_tokens,
+    count_turn_tokens,
     rewrite_query_with_history,
+    update_history_summary,
     NO_ANSWER_MESSAGE,
 )
 
 
-# ============================================================
 # 0. Logging configuration
-#
-# Writes to a persistent file (docintel.log, in whatever
-# directory the server is run from) as well as the console, so
-# there's a real record of what happened after the terminal
-# that ran the server is gone — not just print() statements
-# visible only while it's running.
-# ============================================================
-
 logging.basicConfig(
     level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.FileHandler("docintel.log"),
-        logging.StreamHandler(),
+        logging.StreamHandler(), #termial
     ],
 )
-
-# The root level above is WARNING so third-party libraries
-# (httpx logs every single OpenAI API call and every test
-# request at INFO level) don't flood the file — only this
-# app's own logger is turned up to actually be verbose.
+# show only warnings and above from httpx (used by requests) to avoid cluttering the log with connection info
 logging.getLogger("httpx").setLevel(logging.WARNING)
-
 logger = logging.getLogger("docintel")
 logger.setLevel(logging.INFO)
 
 
-# ============================================================
 # 1. Create FastAPI application
-# ============================================================
-
 app = FastAPI(
     title="DocIntel",
     description="AI Document Intelligence and RAG Assistant",
@@ -71,12 +58,8 @@ app = FastAPI(
 )
 
 
-# ============================================================
 # 2. Upload directory
-# ============================================================
-
 UPLOAD_DIR = Path("uploads")
-
 UPLOAD_DIR.mkdir(
     exist_ok=True
 )
@@ -89,10 +72,90 @@ ALLOWED_UPLOAD_EXTENSIONS = (
 )
 
 
-# ============================================================
-# 3. Request models
-# ============================================================
+# 2b. Conversation history compaction.
+HISTORY_TOKEN_BUDGET = 1200
 
+MIN_WINDOW_TURNS = 2
+
+
+def find_window_start(chat_history: list[dict]) -> int:
+    """
+    Index of the first turn to keep verbatim. Walks backwards from the
+    newest turn, keeping turns while they fit HISTORY_TOKEN_BUDGET,
+    but never returning fewer than MIN_WINDOW_TURNS turns.
+
+    This is monotonic in history length: past turns' token counts
+    never change, so adding a turn can only push the boundary forward
+    or leave it put. That is what keeps the summarized_turns watermark
+    consistent across requests — without it, the boundary could move
+    backwards and turns would get summarized twice.
+    """
+
+    used = 0
+    start = len(chat_history)
+
+    for index in range(len(chat_history) - 1, -1, -1):
+
+        used += count_turn_tokens(chat_history[index])
+
+        kept = len(chat_history) - index
+
+        if kept > MIN_WINDOW_TURNS and used > HISTORY_TOKEN_BUDGET:
+            break
+
+        start = index
+
+    return start
+
+
+def compact_history(
+    session_id: int | None,
+    chat_history: list[dict],
+) -> tuple[str | None, list[dict]]:
+    """
+    Split history into (summary, verbatim_window), first folding any
+    turns that have aged out of the window into the session's rolling
+    summary.
+
+    Returns (None, window) when there is no session_id, since there is
+    then nowhere to persist a summary — older turns are simply dropped
+    rather than summarized, which also means no extra LLM call.
+
+    The raw turns are never destroyed: sessions_db keeps every turn in
+    the messages table, so the UI still replays the full conversation.
+    Compaction only decides what the LLM sees.
+    """
+
+    window_start = find_window_start(chat_history)
+
+    if not session_id:
+        return None, chat_history[window_start:]
+
+    summary, summarized_turns = sessions_db.get_history_summary(
+        session_id
+    )
+
+    to_fold = chat_history[summarized_turns:window_start]
+
+    if to_fold:
+
+        summary = update_history_summary(summary, to_fold)
+
+        sessions_db.set_history_summary(
+            session_id, summary, window_start
+        )
+
+        logger.info(
+            f"Compacted history: session={session_id} | "
+            f"folded={len(to_fold)} turn(s) | "
+            f"summarized_turns={window_start} | "
+            f"window={len(chat_history) - window_start} turn(s) | "
+            f"summary_tokens={count_tokens(summary)}"
+        )
+
+    return summary, chat_history[window_start:]
+
+# 3. Request models
 class ChatTurn(BaseModel):
     question: str
     answer: str
@@ -100,8 +163,9 @@ class ChatTurn(BaseModel):
 
 class QuestionRequest(BaseModel):
     question: str
-    chat_history: list[ChatTurn] = []
+    chat_history: list[ChatTurn] = [] #A list containing multiple previous conversation turns.
     document: str | None = None
+    session_id: int | None = None
 
 
 class URLRequest(BaseModel):
@@ -125,10 +189,12 @@ class CompareDocumentsRequest(BaseModel):
     focus: str = ""
 
 
-# ============================================================
-# 4. Home endpoint
-# ============================================================
+class SessionRenameRequest(BaseModel):
+    title: str
 
+
+
+# 4. Home endpoint
 @app.get("/")
 def home():
 
@@ -137,10 +203,7 @@ def home():
     }
 
 
-# ============================================================
 # 5. Upload a document (PDF, TXT, DOCX, or MD)
-# ============================================================
-
 @app.post("/documents/upload")
 async def upload_document(
     file: UploadFile = File(...),
@@ -193,19 +256,13 @@ async def upload_document(
             "chunks_stored": 0,
         }
 
-    # Re-uploading the same filename with DIFFERENT content (e.g.
-    # an edited policy) is a content update, not a duplicate --
-    # find_duplicate() above already ruled out an exact-content
-    # match. Without this, the old chunks would stick around
-    # alongside the new ones under the same document_name if the
-    # new version has fewer chunks than the old one.
     delete_document(file.filename)
 
     # Create file path
     file_path = UPLOAD_DIR / file.filename
 
     # Save uploaded file
-    with file_path.open("wb") as buffer:
+    with file_path.open("wb") as buffer: 
 
         buffer.write(file_bytes)
 
@@ -245,22 +302,14 @@ async def upload_document(
         "company": result["company"],
     }
 
-
-# ============================================================
 # 6. Upload document from URL
-# ============================================================
-
 @app.post("/documents/upload-url")
 def upload_document_from_url(
     request: URLRequest
 ):
 
     url = request.url.strip()
-
-    # --------------------------------------------------------
     # Download URL
-    # --------------------------------------------------------
-
     try:
 
         response = requests.get(
@@ -290,20 +339,14 @@ def upload_document_from_url(
             detail=f"Could not download URL: {exc}"
         )
 
-
-    # --------------------------------------------------------
     # Detect content type
-    # --------------------------------------------------------
-
     content_type = response.headers.get(
         "content-type",
         ""
     ).lower()
 
 
-    # ========================================================
     # CASE 1: PDF URL
-    # ========================================================
 
     if (
         "application/pdf" in content_type
@@ -402,9 +445,7 @@ def upload_document_from_url(
         }
 
 
-    # ========================================================
     # CASE 2: HTML webpage
-    # ========================================================
 
     if "text/html" in content_type:
 
@@ -439,6 +480,7 @@ def upload_document_from_url(
             }
 
         try:
+            #we are doing the steps manually here because ingest_document is designed for files, not URLs
 
             # Extract webpage
             content = extract_webpage(
@@ -516,9 +558,7 @@ def upload_document_from_url(
         }
 
 
-    # ========================================================
     # CASE 3: Unsupported content
-    # ========================================================
 
     raise HTTPException(
         status_code=400,
@@ -528,11 +568,7 @@ def upload_document_from_url(
         )
     )
 
-
-# ============================================================
 # 7. List documents in ChromaDB
-# ============================================================
-
 @app.get("/documents")
 def get_documents():
 
@@ -549,11 +585,7 @@ def get_documents():
         "total_chunks": total_chunks,
     }
 
-
-# ============================================================
 # 8. Delete a document from ChromaDB
-# ============================================================
-
 @app.delete("/documents")
 def remove_document(
     request: DocumentDeleteRequest
@@ -591,10 +623,118 @@ def remove_document(
     }
 
 
-# ============================================================
-# 9. Ask question
-# ============================================================
 
+# 8c. Chat sessions (persisted history, listed in the sidebar
+# like ChatGPT's past-chats list)
+
+@app.post("/sessions")
+def create_chat_session():
+
+    return sessions_db.create_session()
+
+
+@app.get("/sessions")
+def list_chat_sessions():
+
+    return {"sessions": sessions_db.list_sessions()}
+
+
+@app.get("/sessions/{session_id}")
+def get_chat_session(session_id: int):
+
+    if not sessions_db.session_exists(session_id):
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id} not found",
+        )
+
+    return {"messages": sessions_db.get_session_messages(session_id)}
+
+
+@app.get("/sessions/{session_id}/context")
+def get_chat_session_context(session_id: int):
+    """
+    How this session's history is currently split between the
+    verbatim prompt window and the rolling summary — what the
+    "Memory" bar in the UI renders.
+
+    Pure arithmetic over data already stored: it reuses the same
+    find_window_start() the ask flow uses, so the numbers shown are
+    the real ones, not an estimate. No LLM call, so this is safe to
+    hit on every Streamlit rerun.
+    """
+
+    if not sessions_db.session_exists(session_id):
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id} not found",
+        )
+
+    messages = sessions_db.get_session_messages(session_id)
+
+    summary, summarized_turns = sessions_db.get_history_summary(
+        session_id
+    )
+
+    # The window is computed from the stored turns, which mirror what
+    # the frontend sends on the next question — so this is what the
+    # next prompt will actually carry.
+    window_start = find_window_start(messages)
+
+    window_tokens = sum(
+        count_turn_tokens(turn)
+        for turn in messages[window_start:]
+    )
+
+    return {
+        "total_turns": len(messages),
+        "summarized_turns": summarized_turns,
+        "verbatim_turns": len(messages) - window_start,
+        "window_tokens": window_tokens,
+        "token_budget": HISTORY_TOKEN_BUDGET,
+        "has_summary": summary is not None,
+    }
+
+
+@app.patch("/sessions/{session_id}")
+def rename_chat_session(
+    session_id: int,
+    request: SessionRenameRequest,
+):
+
+    updated = sessions_db.rename_session(
+        session_id, request.title.strip()
+    )
+
+    if updated == 0:
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id} not found",
+        )
+
+    return {"id": session_id, "title": request.title.strip()}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_chat_session(session_id: int):
+
+    deleted = sessions_db.delete_session(session_id)
+
+    if deleted == 0:
+
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id} not found",
+        )
+
+    return {"id": session_id, "message": "Session deleted"}
+
+
+# 9. Ask question
+#streaming responses from your FastAPI backend to your Streamlit frontend.
 def stream_ndjson(event: dict) -> str:
     """
     One line of newline-delimited JSON. NDJSON rather than full
@@ -621,21 +761,21 @@ def run_ask_pipeline(request: QuestionRequest):
         for turn in request.chat_history
     ]
 
-    # ----------------------------------------------------------
-    # Step 0: Rewrite follow-up questions into standalone ones
-    # BEFORE retrieval. Chat history was already used for the
-    # final answer, but never for retrieval itself — so a
-    # follow-up like "what about their pricing?" would search
-    # using that literal text, with no idea what "their" means.
-    # Skipped entirely on a first question, since there's nothing
-    # yet to resolve against.
-    # ----------------------------------------------------------
+    # Compact before anything else uses the history, so the rewriter
+    # and the answer call both see the same (summary, window) pair
+    # rather than each paying for the full transcript.
+    history_summary, history_window = compact_history(
+        request.session_id,
+        chat_history_dicts,
+    )
 
-    if chat_history_dicts:
+    #rewrite the question based on chat history if available
+    if history_window or history_summary:
 
         search_question = rewrite_query_with_history(
             request.question,
-            chat_history_dicts,
+            history_window,
+            history_summary,
         )
 
     else:
@@ -654,10 +794,8 @@ def run_ask_pipeline(request: QuestionRequest):
             "message": f'Interpreting as: "{search_question}"',
         })
 
-    # ----------------------------------------------------------
+   
     # Step 1: Retrieve relevant chunks
-    # ----------------------------------------------------------
-
     yield stream_ndjson({
         "type": "status",
         "message": "Retrieving relevant documents...",
@@ -726,6 +864,17 @@ def run_ask_pipeline(request: QuestionRequest):
             ),
         })
 
+        if request.session_id:
+
+            sessions_db.add_message(
+                session_id=request.session_id,
+                question=request.question,
+                answer=NO_ANSWER_MESSAGE,
+                sources=[],
+                confidence=confidence,
+                scope_document=request.document,
+            )
+
         yield stream_ndjson({
             "type": "result",
             "data": {
@@ -736,13 +885,10 @@ def run_ask_pipeline(request: QuestionRequest):
             },
         })
 
-        return
+        return  #llm never called and further steps skipped.
 
-
-    # ----------------------------------------------------------
     # Step 3: Send chunks to LLM
-    # ----------------------------------------------------------
-
+   
     yield stream_ndjson({
         "type": "status",
         "message": "Generating answer...",
@@ -751,13 +897,11 @@ def run_ask_pipeline(request: QuestionRequest):
     answer = call_llm(
         search_question,
         retrieved_chunks,
-        chat_history=chat_history_dicts,
+        chat_history=history_window,
+        history_summary=history_summary,
     )
 
-
-    # ----------------------------------------------------------
     # Step 4: Prepare sources
-    # ----------------------------------------------------------
 
     sources = []
 
@@ -830,11 +974,7 @@ def run_ask_pipeline(request: QuestionRequest):
             ),
         })
 
-
-    # ----------------------------------------------------------
     # Step 6: Yield the final result
-    # ----------------------------------------------------------
-
     logger.info(
         f"Ask (LLM called): "
         f"{request.question!r} | "
@@ -843,6 +983,17 @@ def run_ask_pipeline(request: QuestionRequest):
         f"sources={len(sources)} | "
         f"{elapsed:.2f}s"
     )
+
+    if request.session_id:
+
+        sessions_db.add_message(
+            session_id=request.session_id,
+            question=request.question,
+            answer=answer,
+            sources=sources,
+            confidence=confidence,
+            scope_document=request.document,
+        )
 
     yield stream_ndjson({
         "type": "result",
@@ -866,10 +1017,8 @@ def ask_question(
     )
 
 
-# ============================================================
-# 10. Compare two companies
-# ============================================================
 
+# 10. Compare two companies
 def run_compare_pipeline(request: CompareRequest):
     """
     Same streaming shape as run_ask_pipeline, but retrieves each
@@ -1034,10 +1183,8 @@ def compare_documents(
     )
 
 
-# ============================================================
-# 11. Compare two specific documents ("what changed")
-# ============================================================
 
+# 11. Compare two specific documents ("what changed")
 def run_compare_documents_pipeline(
     request: CompareDocumentsRequest
 ):
